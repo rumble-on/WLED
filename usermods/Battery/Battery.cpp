@@ -1,6 +1,9 @@
 #include "wled.h"
 #include "battery_defaults.h"
 #include "UMBattery.h"
+#if USERMOD_BATTERY_ADS1115_ENABLED
+  #include <Adafruit_ADS1X15.h>
+#endif
 #include "types/UnkownUMBattery.h"
 #include "types/LionUMBattery.h"
 #include "types/LipoUMBattery.h"
@@ -16,6 +19,18 @@ class UsermodBattery : public Usermod
   private:
     // battery pin can be defined in my_config.h
     int8_t batteryPin = USERMOD_BATTERY_MEASUREMENT_PIN;
+
+    // ADS1115 input (I2C)
+    #if USERMOD_BATTERY_ADS1115_ENABLED
+      bool useAds1115 = USERMOD_BATTERY_ADS1115_ENABLED;
+      uint8_t ads1115Address = USERMOD_BATTERY_ADS1115_I2C_ADDRESS;
+      uint8_t ads1115Channel = USERMOD_BATTERY_ADS1115_CHANNEL;
+      uint8_t ads1115Gain = USERMOD_BATTERY_ADS1115_GAIN;
+      bool ads1115Ready = false;
+      Adafruit_ADS1115 ads1115;
+    #else
+      const bool useAds1115 = false;
+    #endif
     
     UMBattery* bat = new UnkownUMBattery();
     batteryConfig cfg;
@@ -59,6 +74,10 @@ class UsermodBattery : public Usermod
     static const char _duration[];
     static const char _init[];
     static const char _haDiscovery[];
+    static const char _ads1115[];
+    static const char _i2cAddress[];
+    static const char _channel[];
+    static const char _gain[];
 
     /**
      * Helper for rounding floating point values 
@@ -67,6 +86,65 @@ class UsermodBattery : public Usermod
     {
       float nx = (int)(x * 100 + .5);
       return (float)(nx / 100);
+    }
+
+    #if USERMOD_BATTERY_ADS1115_ENABLED
+    adsGain_t mapAds1115Gain(uint8_t gain) const
+    {
+      switch (gain)
+      {
+        case 0: return GAIN_TWOTHIRDS; // +/- 6.144V
+        case 1: return GAIN_ONE;       // +/- 4.096V
+        case 2: return GAIN_TWO;       // +/- 2.048V
+        case 3: return GAIN_FOUR;      // +/- 1.024V
+        case 4: return GAIN_EIGHT;     // +/- 0.512V
+        case 5: return GAIN_SIXTEEN;   // +/- 0.256V
+        default: return GAIN_ONE;
+      }
+    }
+
+    uint8_t sanitizeAds1115Channel(uint8_t channel) const
+    {
+      return min<uint8_t>(3, channel);
+    }
+
+    uint8_t sanitizeAds1115Address(uint8_t address) const
+    {
+      switch (address)
+      {
+        case 0x48:
+        case 0x49:
+        case 0x4A:
+        case 0x4B:
+          return address;
+        default:
+          return 0x48;
+      }
+    }
+
+    void initAds1115()
+    {
+      ads1115Ready = false;
+      if (!useAds1115) return;
+      if (i2c_scl < 0 || i2c_sda < 0) return;
+
+      ads1115Address = sanitizeAds1115Address(ads1115Address);
+      ads1115Channel = sanitizeAds1115Channel(ads1115Channel);
+      ads1115.setGain(mapAds1115Gain(ads1115Gain));
+
+      if (ads1115.begin(ads1115Address)) {
+        ads1115Ready = true;
+      }
+    }
+    #endif
+
+    bool voltageSourceReady() const
+    {
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      return useAds1115 ? ads1115Ready : batteryPin >= 0;
+      #else
+      return batteryPin >= 0;
+      #endif
     }
 
     /**
@@ -95,7 +173,7 @@ class UsermodBattery : public Usermod
     void lowPowerIndicator()
     {
       if (!lowPowerIndicatorEnabled) return;
-      if (batteryPin < 0) return;  // no measurement
+      if (!voltageSourceReady()) return;  // no measurement
       if (lowPowerIndicationDone && lowPowerIndicatorReactivationThreshold <= bat->getLevel()) lowPowerIndicationDone = false;
       if (lowPowerIndicatorThreshold <= bat->getLevel()) return;
       if (lowPowerIndicationDone) return;
@@ -117,6 +195,14 @@ class UsermodBattery : public Usermod
      */
     float readVoltage()
     {
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      if (useAds1115) {
+        if (!ads1115Ready) return -1.0f;
+        int16_t raw = ads1115.readADC_SingleEnded(ads1115Channel);
+        float v = ads1115.computeVolts(raw);
+        return v * bat->getVoltageMultiplier() + bat->getCalibration();
+      }
+      #endif
       #ifdef ARDUINO_ARCH_ESP32
         // use calibrated millivolts analogread on esp32 (150 mV ~ 2450 mV default attentuation) and divide by 1000 to get from milivolts to volts and multiply by voltage multiplier and apply calibration value
         return (analogReadMilliVolts(batteryPin) / 1000.0f) * bat->getVoltageMultiplier()  + bat->getCalibration();
@@ -194,6 +280,11 @@ class UsermodBattery : public Usermod
       // update the choosen battery type with configured values
       bat->update(cfg);
 
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      initAds1115();
+      #endif
+
+      if (!useAds1115) {
       #ifdef ARDUINO_ARCH_ESP32
         bool success = false;
         DEBUG_PRINTLN(F("Allocating battery pin..."));
@@ -212,6 +303,7 @@ class UsermodBattery : public Usermod
       #else //ESP8266 boards have only one analog input pin A0
         pinMode(batteryPin, INPUT);
       #endif
+      }
 
       // First voltage reading is delayed to allow voltage stabilization after powering up
       nextReadTime = millis() + initialDelay;
@@ -266,7 +358,7 @@ class UsermodBattery : public Usermod
       nextReadTime = millis() + readingInterval;
       lastReadTime = millis();
 
-      if (batteryPin < 0) return;  // nothing to read
+      if (!voltageSourceReady()) return;  // nothing to read
 
       initializing = false;
       float rawValue = readVoltage();
@@ -299,7 +391,16 @@ class UsermodBattery : public Usermod
       JsonObject user = root["u"];
       if (user.isNull()) user = root.createNestedObject("u");
 
-      if (batteryPin < 0) {
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      if (useAds1115 && !ads1115Ready) {
+        JsonArray infoVoltage = user.createNestedArray(F("Battery voltage"));
+        infoVoltage.add(F("n/a"));
+        infoVoltage.add(F(" ADS1115 not ready"));
+        return;
+      }
+      #endif
+
+      if (!useAds1115 && batteryPin < 0) {
         JsonArray infoVoltage = user.createNestedArray(F("Battery voltage"));
         infoVoltage.add(F("n/a"));
         infoVoltage.add(F(" invalid GPIO"));
@@ -345,6 +446,14 @@ class UsermodBattery : public Usermod
       battery[FPSTR(_readInterval)] = readingInterval;
       battery[FPSTR(_haDiscovery)] = HomeAssistantDiscovery;
 
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      JsonObject ads = battery.createNestedObject(FPSTR(_ads1115));
+      ads[FPSTR(_enabled)] = useAds1115;
+      ads[FPSTR(_i2cAddress)] = ads1115Address;
+      ads[FPSTR(_channel)] = ads1115Channel;
+      ads[FPSTR(_gain)] = ads1115Gain;
+      #endif
+
       JsonObject ao = battery.createNestedObject(F("auto-off"));  // auto off section
       ao[FPSTR(_enabled)] = autoOffEnabled;
       ao[FPSTR(_threshold)] = autoOffThreshold;
@@ -366,6 +475,18 @@ class UsermodBattery : public Usermod
       setReadingInterval(battery[FPSTR(_readInterval)] | readingInterval);
       setHomeAssistantDiscovery(battery[FPSTR(_haDiscovery)] | HomeAssistantDiscovery);
 
+      #if USERMOD_BATTERY_ADS1115_ENABLED
+      JsonObject ads = battery[FPSTR(_ads1115)];
+      if (!ads.isNull()) {
+        getJsonValue(ads[FPSTR(_enabled)], useAds1115);
+        getJsonValue(ads[FPSTR(_i2cAddress)], ads1115Address);
+        getJsonValue(ads[FPSTR(_channel)], ads1115Channel);
+        getJsonValue(ads[FPSTR(_gain)], ads1115Gain);
+        ads1115Address = sanitizeAds1115Address(ads1115Address);
+        ads1115Channel = sanitizeAds1115Channel(ads1115Channel);
+      }
+      #endif
+
       JsonObject ao = battery[F("auto-off")];
       setAutoOffEnabled(ao[FPSTR(_enabled)] | autoOffEnabled);
       setAutoOffThreshold(ao[FPSTR(_threshold)] | autoOffThreshold);
@@ -378,7 +499,12 @@ class UsermodBattery : public Usermod
       setLowPowerIndicatorDuration(lp[FPSTR(_duration)] | lowPowerIndicatorDuration);
       
       if(initDone) 
+      {
         bat->update(cfg);
+        #if USERMOD_BATTERY_ADS1115_ENABLED
+        initAds1115();
+        #endif
+      }
     }
 
     /**
@@ -468,7 +594,8 @@ class UsermodBattery : public Usermod
       addBatteryToJsonObject(battery, false);
 
       // read voltage in case calibration or voltage multiplier changed to see immediate effect
-      bat->setVoltage(readVoltage());
+      if (voltageSourceReady())
+        bat->setVoltage(readVoltage());
 
       DEBUG_PRINTLN(F("Battery config saved."));
     }
@@ -855,6 +982,10 @@ const char UsermodBattery::_preset[]        PROGMEM = "preset";
 const char UsermodBattery::_duration[]      PROGMEM = "duration";
 const char UsermodBattery::_init[]          PROGMEM = "init";
 const char UsermodBattery::_haDiscovery[]   PROGMEM = "HA-discovery";
+const char UsermodBattery::_ads1115[]       PROGMEM = "ads1115";
+const char UsermodBattery::_i2cAddress[]    PROGMEM = "i2c-address";
+const char UsermodBattery::_channel[]       PROGMEM = "channel";
+const char UsermodBattery::_gain[]          PROGMEM = "gain";
 
 
 static UsermodBattery battery;

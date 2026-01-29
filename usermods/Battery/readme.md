@@ -60,6 +60,10 @@ In `platformio_override.ini` (or `platformio.ini`)<br>Under: `custom_usermods =`
 | `USERMOD_BATTERY_MEASUREMENT_PIN`               |             | Defaults to A0 on ESP8266 and GPIO35 on ESP32                                         |
 | `USERMOD_BATTERY_MEASUREMENT_INTERVAL`          | ms          | Battery check interval. defaults to 30 seconds                                        |
 | `USERMOD_BATTERY_INITIAL_DELAY`                 | ms          | Delay before initial reading. defaults to 10 seconds to allow voltage stabilization   |
+| `USERMOD_BATTERY_ADS1115_ENABLED`               | true/false  | Use ADS1115 over I2C instead of the analog pin                                         |
+| `USERMOD_BATTERY_ADS1115_I2C_ADDRESS`           |             | ADS1115 I2C address (0x48 - 0x4B)                                                     |
+| `USERMOD_BATTERY_ADS1115_CHANNEL`               | 0-3         | ADS1115 single-ended channel                                                          |
+| `USERMOD_BATTERY_ADS1115_GAIN`                  | 0-5         | ADS1115 gain (0..5 => TWOTHIRDS, ONE, TWO, FOUR, EIGHT, SIXTEEN)                       |
 | `USERMOD_BATTERY_{TYPE}_MIN_VOLTAGE`            | v           | Minimum battery voltage. default is 2.6 (18650 battery standard)                      |
 | `USERMOD_BATTERY_{TYPE}_MAX_VOLTAGE`            | v           | Maximum battery voltage. default is 4.2 (18650 battery standard)                      |
 | `USERMOD_BATTERY_{TYPE}_TOTAL_CAPACITY`         | mAh         | The capacity of all cells in parallel summed up                                       |
