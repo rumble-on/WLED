@@ -8,6 +8,7 @@
 
 #include "dmx_input.h"
 #include <rdm/responder.h>
+#include <dmx/sniffer.h>
 
 void rdmPersonalityChangedCb(dmx_port_t dmxPort, const rdm_header_t *header,
                              void *context)
@@ -47,8 +48,8 @@ void rdmAddressChangedCb(dmx_port_t dmxPort, const rdm_header_t *header,
 
 static dmx_config_t createConfig()
 {
-  dmx_config_t config;
-  config.pd_size = 255;
+  dmx_config_t config = {};
+  config.pd_size = 0;
   config.dmx_start_address = DMXAddress;
   config.model_id = 0;
   config.product_category = RDM_PRODUCT_CATEGORY_FIXTURE;
@@ -97,6 +98,7 @@ void dmxReceiverTask(void *context)
   if (instance->installDriver()) {
     while (true) {
       instance->updateInternal();
+      vTaskDelay(1);
     }
   }
 }
@@ -112,12 +114,34 @@ bool DMXInput::installDriver()
   }
 
   DEBUG_PRINTF("Listening for DMX on pin %u\n", rxPin);
-  DEBUG_PRINTF("Sending DMX on pin %u\n", txPin);
-  DEBUG_PRINTF("DMX enable pin is: %u\n", enPin);
-  dmx_set_pin(inputPortNum, txPin, rxPin, enPin);
+  if (txPin != 255) {
+    DEBUG_PRINTF("DMX input using UART TX pin %u for port routing only\n", txPin);
+  } else {
+    DEBUG_PRINTF("DMX input running in RX-only mode\n");
+  }
+  bool dmx_set_pin_result = dmx_set_pin(inputPortNum,
+                                        (txPin != 255) ? txPin : DMX_PIN_NO_CHANGE,
+                                        rxPin,
+                                        DMX_PIN_NO_CHANGE);
+  DEBUG_PRINTF("DMX set pin result: %s\n", dmx_set_pin_result ? "true" : "false");
+  esp_err_t gpio_isr_result = gpio_install_isr_service(0);
+  if (gpio_isr_result == ESP_OK) {
+    DEBUG_PRINTLN("DMX GPIO ISR service installed");
+  } else if (gpio_isr_result == ESP_ERR_INVALID_STATE) {
+    DEBUG_PRINTLN("DMX GPIO ISR service already installed");
+  } else {
+    DEBUG_PRINTF("DMX GPIO ISR service install failed: %d\n", gpio_isr_result);
+  }
+  bool dmx_sniffer_result = dmx_sniffer_enable(inputPortNum, rxPin);
+  DEBUG_PRINTF("DMX sniffer enable result: %s\n", dmx_sniffer_result ? "true" : "false");
 
-  rdm_register_dmx_start_address(inputPortNum, rdmAddressChangedCb, this);
-  rdm_register_dmx_personality(inputPortNum, rdmPersonalityChangedCb, this);
+  /*bool rdm_register_dmx_start_address_result = rdm_register_dmx_start_address(inputPortNum, rdmAddressChangedCb, this);
+  DEBUG_PRINTF("RDM register DMX start address result: %s\n", rdm_register_dmx_start_address_result ? "true" : "false");
+  bool rdm_register_dmx_personality_result = rdm_register_dmx_personality(inputPortNum, rdmPersonalityChangedCb, this);
+  DEBUG_PRINTF("RDM register DMX personality result: %s\n", rdm_register_dmx_personality_result ? "true" : "false");
+  rdmIdentifySupported = rdm_register_identify_device(inputPortNum, nullptr, this);
+  DEBUG_PRINTF("RDM register identify result: %s\n", rdmIdentifySupported ? "true" : "false");
+  */
   initialized = true;
   return true;
 }
@@ -142,34 +166,33 @@ void DMXInput::init(uint8_t rxPin, uint8_t txPin, uint8_t enPin, uint8_t inputPo
     return;
   }
 
-  if (rxPin > 0 && enPin > 0 && txPin > 0) {
-
+  if (rxPin > 0) {
+  
     const managed_pin_type pins[] = {
-        {(int8_t)txPin, false}, // these are not used as gpio pins, thus isOutput is always false.
-        {(int8_t)rxPin, false},
-        {(int8_t)enPin, false}};
-    const bool pinsAllocated = PinManager::allocateMultiplePins(pins, 3, PinOwner::DMX_INPUT);
+        {(int8_t)rxPin, false}};
+    const bool pinsAllocated = PinManager::allocateMultiplePins(pins, 1, PinOwner::DMX_INPUT);
     if (!pinsAllocated) {
-      DEBUG_PRINTF("DMXInput: Error: Failed to allocate pins for DMX_INPUT. Pins already in use:\n");
+      DEBUG_PRINTF("DMXInput: Error: Failed to allocate RX pin for DMX_INPUT. Pin already in use:\n");
       DEBUG_PRINTF("rx in use by: %s\n", PinManager::getPinOwner(rxPin));
-      DEBUG_PRINTF("tx in use by: %s\n", PinManager::getPinOwner(txPin));
-      DEBUG_PRINTF("en in use by: %s\n", PinManager::getPinOwner(enPin));
       return;
-    }
+      }else {
+        DEBUG_PRINTF("DMXInput: Successfully allocated RX pin for DMX_INPUT rx: %u\n", rxPin); 
+      }
+  
+      this->rxPin = rxPin;
+      this->txPin = txPin;
+      this->enPin = 255;
 
-    this->rxPin = rxPin;
-    this->txPin = txPin;
-    this->enPin = enPin;
-
-    // put dmx receiver into seperate task because it should not be blocked
-    // pin to core 0 because wled is running on core 1
-    xTaskCreatePinnedToCore(dmxReceiverTask, "DMX_RCV_TASK", 10240, this, 2, &task, 0);
-    if (!task) {
-      DEBUG_PRINTF("Error: Failed to create dmx rcv task");
-    }
+      // esp_dmx reception on classic ESP32 appears to be more reliable on core 0.
+      xTaskCreatePinnedToCore(dmxReceiverTask, "DMX_RCV_TASK", 10240, this, 1, &task, 0);
+      if (!task) {
+        DEBUG_PRINTF("Error: Failed to create dmx rcv task");
+      }else {
+        DEBUG_PRINTF("DMXInput: Successfully created DMX receive task on core 0 with handle %p\n", task);
+      }
   }
   else {
-    DEBUG_PRINTLN("DMX input disabled due to rxPin, enPin or txPin not set");
+    DEBUG_PRINTLN("DMX input disabled due to rxPin not set");
     return;
   }
 }
@@ -180,41 +203,140 @@ void DMXInput::updateInternal()
     return;
   }
 
+  static int overflow_count = 0;
+  static int packet_count = 0;
+  static int timeout_count = 0;
+
   checkAndUpdateConfig();
 
   dmx_packet_t packet;
-  unsigned long now = millis();
+  unsigned long receive_start = millis();
+  
+  // Debug: Log receive attempts occasionally
+  static int receive_attempts = 0;
+  receive_attempts++;
+  if (receive_attempts % 100 == 0) {
+    DEBUG_PRINTF("DMX: receive attempt #%d, connected=%d\n", receive_attempts, (int)connected.load());
+  }
+  
   if (dmx_receive(inputPortNum, &packet, DMX_TIMEOUT_TICK)) {
+    unsigned long receive_time = millis() - receive_start;
+    packet_count++;
+    timeout_count = 0;  // Reset timeout counter on successful receive
+    
+    if (packet_count <= 5 || packet_count % 200 == 0) {
+      DEBUG_PRINTF("DMX: Received packet! err=%d, size=%u, sc=%d, time=%lu ms\n",
+                   packet.err, unsigned(packet.size), packet.sc, receive_time);
+    }
+    
+    // Warn if packet is incomplete (less than typical DMX)
+    if (packet.size < 10) {
+      DEBUG_PRINTF("DMX WARNING: Very small packet (%d bytes) - may be incomplete!\n", packet.size);
+    }
+    
+    // Read DMX data regardless of UART_OVERFLOW (data may still be valid)
+    if (!packet.is_rdm && packet.size > 0) {
+      const std::lock_guard<std::mutex> lock(dmxDataLock);
+      const size_t readSize = std::min(packet.size, sizeof(dmxdata));
+      memset(dmxdata, 0, sizeof(dmxdata));
+      dmx_read(inputPortNum, dmxdata, readSize);
+      
+      // Log channel data without the start code, since DMX slot 0 is always the SC.
+      if (packet_count <= 5) {  // Only log first 5 packets
+        const size_t firstSlot = (readSize > 1) ? 1 : 0;
+        const size_t slotCount = (readSize > 1) ? std::min(readSize - 1, size_t(4)) : std::min(readSize, size_t(4));
+        DEBUG_PRINTF("DMX data first %u slots%s: [",
+                     unsigned(slotCount),
+                     (readSize > 1) ? " (excluding start code)" : "");
+        for (size_t i = 0; i < slotCount; i++) {
+          if (i > 0) DEBUG_PRINTF(",");
+          DEBUG_PRINTF("%d", dmxdata[firstSlot + i]);
+        }
+        DEBUG_PRINTF("]\n");
+      }
+    }
+    
+    // Handle error conditions
     if (!packet.err) {
+      // No error - normal operation
       if(!connected) {
         DEBUG_PRINTLN("DMX Input - connected");
       }
       connected = true;
-      identify = isIdentifyOn();
-      if (!packet.is_rdm) {
-        const std::lock_guard<std::mutex> lock(dmxDataLock);
-        dmx_read(inputPortNum, dmxdata, packet.size);
+        identify = rdmIdentifySupported && isIdentifyOn();
       }
+    else if (packet.err == DMX_ERR_UART_OVERFLOW) {
+      // UART overflow is tolerable - data may be valid, keep connected
+      overflow_count++;
+      if(!connected) {
+        DEBUG_PRINTLN("DMX Input - connected (with overflow tolerance)");
+      }
+      connected = true;
+      DEBUG_PRINTF("DMX packet overflow tolerated: size: %d, sc: %d, is_rdm: %d, total_packets: %d, overflows: %d, receive_time: %lu ms\n", 
+                   packet.size, packet.sc, packet.is_rdm, packet_count, overflow_count, receive_time);
     }
     else {
+      // Critical errors - disconnect
+      const char* errStr;
+      switch (packet.err) {
+        case DMX_OK: errStr = "DMX_OK"; break;
+        case DMX_ERR_TIMEOUT: errStr = "DMX_ERR_TIMEOUT"; break;
+        case DMX_ERR_UART_OVERFLOW: errStr = "DMX_ERR_UART_OVERFLOW"; break;
+        case DMX_ERR_IMPROPER_SLOT: errStr = "DMX_ERR_IMPROPER_SLOT"; break;
+        case DMX_FAIL: errStr = "DMX_FAIL"; break;
+        default: errStr = "UNKNOWN"; break;
+      }
+      DEBUG_PRINTF("DMX packet critical error: %s (%d), size: %d, sc: %d, is_rdm: %d, total_packets: %d, receive_time: %lu ms\n", 
+                   errStr, packet.err, packet.size, packet.sc, packet.is_rdm, packet_count, receive_time);
+      if(connected) {
+        DEBUG_PRINTLN("DMX Input - disconnected");
+      }
       connected = false;
     }
   }
   else {
-    if(connected) {
-      DEBUG_PRINTLN("DMX Input - disconnected");
+    // dmx_receive() returned false - likely timeout (no signal on UART)
+    // Timeouts between packets are normal - don't disconnect immediately
+    timeout_count++;
+    dmx_metadata_t metadata;
+    if (dmx_sniffer_get_data(inputPortNum, &metadata, 0)) {
+      DEBUG_PRINTF("DMX sniffer: break=%lu us, mab=%lu us\n",
+                   (unsigned long)metadata.break_len,
+                   (unsigned long)metadata.mab_len);
     }
-    connected = false;
+      
+    // Only disconnect after many consecutive timeouts (means no packets received)
+    if (timeout_count > 10) {
+      if(connected) {
+        DEBUG_PRINTLN("DMX Input - disconnected (too many timeouts - no signal)");
+      }
+      connected = false;
+    }
+    
+    if (timeout_count % 2 == 0) {  // Log every 2 timeouts to avoid flood
+      DEBUG_PRINTF("DMX: Timeout waiting for packet - timeout_count: %d\n", timeout_count);
+    }
   }
 }
 
 
 void DMXInput::update()
 {
-  if (identify) {
+  static int update_count = 0;
+  update_count++;
+  
+  // Debug: Log update calls occasionally
+  if (update_count % 500 == 0) {
+    bool conn = connected.load();
+    bool ident = identify.load();
+    DEBUG_PRINTF("DMX: update() called, connected=%d, identify=%d, update_count=%d\n", conn, ident, update_count);
+  }
+  
+  if (identify.load()) {
+    DEBUG_PRINTLN("DMX: Executing identify (all LEDs on)");
     turnOnAllLeds();
   }
-  else if (connected) {
+  else if (connected.load()) {
     const std::lock_guard<std::mutex> lock(dmxDataLock);
     handleDMXData(1, 512, dmxdata, REALTIME_MODE_DMX, 0);
   }
@@ -247,6 +369,9 @@ void DMXInput::enable()
 
 bool DMXInput::isIdentifyOn() const
 {
+  if (!rdmIdentifySupported) {
+    return false;
+  }
 
   uint8_t identify = 0;
   const bool gotIdentify = rdm_get_identify_device(inputPortNum, &identify);

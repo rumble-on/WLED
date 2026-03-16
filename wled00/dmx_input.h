@@ -65,6 +65,8 @@ private:
   /// True if dmx is currently connected
   std::atomic<bool> connected{false};
   std::atomic<bool> identify{false};
+  /// RDM identify is only queried when the parameter is registered.
+  bool rdmIdentifySupported = false;
   /// Timestamp of the last time a dmx frame was received
   unsigned long lastUpdate = 0;
 
